@@ -101,20 +101,24 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 
 	// If flow control were active, the third stream would exceed the stream limit.
 	// The first stream also sends 5 bytes against the configured 4-byte data limit.
+	var totalData int
+	var largestStream int
 	for i := range configuredLimit + 1 {
 		acceptCtx, acceptCancel := context.WithTimeout(ctx, 2*time.Second)
 		stream, err := session.AcceptStream(acceptCtx)
 		acceptCancel()
 		require.NoError(t, err, "stream %d should be accepted despite configured limit %d", i+1, configuredLimit)
-		if i == 0 {
-			data, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Len(t, data, 5, "peer data must exceed configured MaxIncomingData=4")
+		data, err := io.ReadAll(stream)
+		require.NoError(t, err)
+		totalData += len(data)
+		if len(data) > largestStream {
+			largestStream = len(data)
 		}
 		require.NoError(t, stream.Close())
 	}
+	require.GreaterOrEqual(t, largestStream, 5, "one peer stream must exceed configured MaxIncomingData=4")
+	require.GreaterOrEqual(t, totalData, 7)
 }
-
 
 // TestWT2RemoteCloseReasonIsReturnedUnsanitized exercises WT_CLOSE_SESSION over
 // a real loopback WebTransport connection. It verifies that CR/LF supplied by
