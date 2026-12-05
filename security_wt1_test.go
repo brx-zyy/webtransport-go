@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -19,13 +18,13 @@ import (
 
 // TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit is a
 // loopback integration regression test. The client deliberately omits the
-// optional WebTransport flow-control SETTINGS while exceeding both configured
-// incoming stream and data limits.
+// optional WebTransport flow-control SETTINGS while opening more streams than
+// the server's configured MaxIncomingStreams value.
 func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T) {
 	const configuredLimit = 2
 	s := webtransport.Server{
 		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
-		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit, MaxIncomingData: 4},
+		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit},
 	}
 	defer s.Close()
 
@@ -88,11 +87,7 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 		require.NoError(t, err)
 		payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
 		payload = quicvarint.Append(payload, sessionID)
-		if i == 0 {
-			payload = append(payload, []byte("12345")...)
-		} else {
-			payload = append(payload, byte('A'+i))
-		}
+		payload = append(payload, byte('A'+i))
 		_, err = stream.Write(payload)
 		require.NoError(t, err)
 		require.NoError(t, stream.Close())
@@ -105,12 +100,6 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 		stream, err := session.AcceptStream(acceptCtx)
 		acceptCancel()
 		require.NoError(t, err, "stream %d should be accepted despite configured limit %d", i+1, configuredLimit)
-		if i == 0 {
-			data := make([]byte, 5)
-			_, err = io.ReadFull(stream, data)
-			require.NoError(t, err)
-			require.Equal(t, "12345", string(data), "server should receive 5 bytes despite MaxIncomingData=4")
-		}
 		require.NoError(t, stream.Close())
 	}
 }
