@@ -186,3 +186,104 @@ func TestWT2RemoteCloseReasonIsReturnedUnsanitized(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), marker)
 }
+
+func TestWT1NegotiatedFlowControlEnforcesIncomingStreamLimit(t *testing.T) {
+	const configuredLimit = 2
+	s := webtransport.Server{
+		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
+		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit, MaxIncomingData: 4},
+	}
+	defer s.Close()
+
+	sessionCh := make(chan *webtransport.Session, 1)
+	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session, err := s.Upgrade(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionCh <- session
+	})
+
+	udpConn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	webtransport.ConfigureHTTP3Server(s.H3)
+	go s.Serve(udpConn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
+	qconf := &quic.Config{
+		EnableDatagrams:                  true,
+		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true,
+	}
+	qconn, err := quic.DialAddr(ctx, addr,
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		qconf,
+	)
+	require.NoError(t, err)
+	defer qconn.CloseWithError(0, "")
+
+	// Advertise a non-zero WebTransport flow-control setting to negotiate it.
+	wtClient := &webtransport.Transport{Config: &webtransport.Config{MaxIncomingStreams: 1}}
+	clientConn, err := wtClient.NewClientConn(qconn)
+	require.NoError(t, err)
+	defer wtClient.Close()
+	url := fmt.Sprintf("https://%s/webtransport", addr)
+	response, clientSession, err := clientConn.Dial(ctx, url, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	var session *webtransport.Session
+	select {
+	case session = <-sessionCh:
+	case <-ctx.Done():
+		t.Fatal("server did not establish WebTransport session")
+	}
+	defer session.CloseWithError(0, "test complete")
+
+	// The request stream ID is the WebTransport session ID.
+	sessionID := uint64(clientSession.sessionID)
+	for i := range configuredLimit + 1 {
+		stream, err := qconn.OpenStreamSync(ctx)
+		require.NoError(t, err)
+		payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
+		payload = quicvarint.Append(payload, sessionID)
+		if i == 0 {
+			payload = append(payload, []byte("12345")...) // exceeds configured 4-byte session data limit
+		} else {
+			payload = append(payload, byte('A'+i))
+		}
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+	}
+
+	// If flow control were active, the third stream would exceed the stream limit.
+	// The first stream also sends 5 bytes against the configured 4-byte data limit.
+	var totalData int
+	var largestStream int
+	for i := range configuredLimit {
+		acceptCtx, acceptCancel := context.WithTimeout(ctx, 2*time.Second)
+		stream, err := session.AcceptStream(acceptCtx)
+		acceptCancel()
+		require.NoError(t, err, "stream %d should be accepted within configured limit %d", i+1, configuredLimit)
+		data, err := io.ReadAll(stream)
+		require.NoError(t, err)
+		totalData += len(data)
+		if len(data) > largestStream {
+			largestStream = len(data)
+		}
+		require.NoError(t, stream.Close())
+	}
+	require.LessOrEqual(t, totalData, 4, "server must enforce MaxIncomingData=4 when flow control is negotiated")
+	require.LessOrEqual(t, largestStream, 4)
+}
+
+	// The third stream must not be delivered to the application.
+	rejectCtx, rejectCancel := context.WithTimeout(ctx, time.Second)
+	defer rejectCancel()
+	_, err = session.AcceptStream(rejectCtx)
+	require.Error(t, err, "third incoming stream must be rejected once the negotiated limit is exhausted")
