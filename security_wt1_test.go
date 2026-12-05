@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/webtransport-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/quic-go/webtransport-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,9 +48,9 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 	defer cancel()
 	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
 	qconf := &quic.Config{
-		EnableDatagrams: true,
+		EnableDatagrams:                  true,
 		EnableStreamResetPartialDelivery: true,
-		RequireStreamCreditRelease: true,
+		RequireStreamCreditRelease:       true,
 	}
 	qconn, err := quic.DialAddr(ctx, addr,
 		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
