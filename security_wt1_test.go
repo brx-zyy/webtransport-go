@@ -269,8 +269,10 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 	require.NoError(t, err)
 	buf := make([]byte, 64)
 	n, readErr := recv.Read(buf)
-	require.NoError(t, readErr)
-	require.Equal(t, "12345", string(buf[:n]))
+	// Read returns the over-limit bytes together with the flow-control error:
+	// the limit violation is detected only after bytes have reached the caller.
 	require.Greater(t, n, configuredLimit,
-		"application received more stream data than negotiated MaxIncomingData")
+		"application must not receive more stream data than negotiated MaxIncomingData")
+	require.Equal(t, "12345", string(buf[:n]))
+	require.ErrorContains(t, readErr, "received more than 4 bytes")
 }
