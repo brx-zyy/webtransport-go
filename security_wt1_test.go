@@ -263,7 +263,8 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 	payload = append(payload, []byte("12345")...)
 	_, err = stream.Write(payload)
 	require.NoError(t, err)
-	require.NoError(t, stream.Close())
+	// Keep the QUIC stream open: final-size accounting otherwise detects the
+	// violation before the application accepts and reads the stream.
 
 	recv, err := session.AcceptStream(ctx)
 	require.NoError(t, err)
