@@ -3,6 +3,7 @@ package webtransport_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -112,4 +113,72 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 		}
 		require.NoError(t, stream.Close())
 	}
+}
+
+
+// TestWT2RemoteCloseReasonIsReturnedUnsanitized exercises WT_CLOSE_SESSION over
+// a real loopback WebTransport connection. It verifies that CR/LF supplied by
+// the peer reaches the application as SessionError text. This is NOT proof
+// that the library itself writes that text to a log.
+func TestWT2RemoteCloseReasonIsReturnedUnsanitized(t *testing.T) {
+	s := webtransport.Server{H3: &http3.Server{TLSConfig: webtransport.TLSConf}}
+	defer s.Close()
+
+	sessionCh := make(chan *webtransport.Session, 1)
+	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session, err := s.Upgrade(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionCh <- session
+	})
+
+	udpConn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	webtransport.ConfigureHTTP3Server(s.H3)
+	go s.Serve(udpConn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
+	qconn, err := quic.DialAddr(ctx, addr,
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, RequireStreamCreditRelease: true},
+	)
+	require.NoError(t, err)
+	defer qconn.CloseWithError(0, "")
+
+	tr := &http3.Transport{EnableDatagrams: true}
+	defer tr.Close()
+	h3conn := tr.NewClientConn(qconn)
+	request, err := h3conn.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	url := fmt.Sprintf("https://%s/webtransport", addr)
+	require.NoError(t, request.SendRequestHeader(webtransport.NewWebTransportRequest(t, url)))
+	response, err := request.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	var session *webtransport.Session
+	select {
+	case session = <-sessionCh:
+	case <-ctx.Done():
+		t.Fatal("server did not establish WebTransport session")
+	}
+
+	const marker = "peer-close\r\nFORGED-ENTRY: marker"
+	capsuleBody := make([]byte, 4+len(marker))
+	binary.BigEndian.PutUint32(capsuleBody[:4], 42)
+	copy(capsuleBody[4:], marker)
+	capsule := quicvarint.Append(nil, 0x2843) // WT_CLOSE_SESSION
+	capsule = quicvarint.Append(capsule, uint64(len(capsuleBody)))
+	capsule = append(capsule, capsuleBody...)
+	_, err = request.Write(capsule)
+	require.NoError(t, err)
+
+	_, err = session.AcceptStream(ctx)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), marker)
 }
