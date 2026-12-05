@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -24,7 +25,7 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 	const configuredLimit = 2
 	s := webtransport.Server{
 		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
-		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit},
+		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit, MaxIncomingData: 4},
 	}
 	defer s.Close()
 
@@ -87,19 +88,28 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 		require.NoError(t, err)
 		payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
 		payload = quicvarint.Append(payload, sessionID)
-		payload = append(payload, byte('A'+i))
+		if i == 0 {
+			payload = append(payload, []byte("12345")...) // exceeds configured 4-byte session data limit
+		} else {
+			payload = append(payload, byte('A'+i))
+		}
 		_, err = stream.Write(payload)
 		require.NoError(t, err)
 		require.NoError(t, stream.Close())
 	}
 
-	// If flow control were active, the third stream would exceed the stream limit,
-	// and the first stream would exceed the 4-byte data limit. Both are accepted.
+	// If flow control were active, the third stream would exceed the stream limit.
+	// The first stream also sends 5 bytes against the configured 4-byte data limit.
 	for i := range configuredLimit + 1 {
 		acceptCtx, acceptCancel := context.WithTimeout(ctx, 2*time.Second)
 		stream, err := session.AcceptStream(acceptCtx)
 		acceptCancel()
 		require.NoError(t, err, "stream %d should be accepted despite configured limit %d", i+1, configuredLimit)
+		if i == 0 {
+			data, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Len(t, data, 5, "peer data must exceed configured MaxIncomingData=4")
+		}
 		require.NoError(t, stream.Close())
 	}
 }
