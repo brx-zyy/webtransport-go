@@ -1,0 +1,105 @@
+package webtransport_test
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/quic-go/webtransport-go"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/stretchr/testify/require"
+)
+
+// TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit is a
+// loopback integration regression test. The client deliberately omits the
+// optional WebTransport flow-control SETTINGS while opening more streams than
+// the server's configured MaxIncomingStreams value.
+func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T) {
+	const configuredLimit = 2
+	s := webtransport.Server{
+		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
+		Config: &webtransport.Config{MaxIncomingStreams: configuredLimit},
+	}
+	defer s.Close()
+
+	sessionCh := make(chan *webtransport.Session, 1)
+	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session, err := s.Upgrade(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionCh <- session
+	})
+
+	udpConn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	webtransport.ConfigureHTTP3Server(s.H3)
+	go s.Serve(udpConn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
+	qconf := &quic.Config{
+		EnableDatagrams: true,
+		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease: true,
+	}
+	qconn, err := quic.DialAddr(ctx, addr,
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		qconf,
+	)
+	require.NoError(t, err)
+	defer qconn.CloseWithError(0, "")
+
+	// The HTTP/3 client advertises WebTransport support and datagrams, but no
+	// SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI / UNI / MAX_DATA extension values.
+	tr := &http3.Transport{EnableDatagrams: true}
+	defer tr.Close()
+	h3conn := tr.NewClientConn(qconn)
+	url := fmt.Sprintf("https://%s/webtransport", addr)
+	request, err := h3conn.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, request.SendRequestHeader(webtransport.NewWebTransportRequest(t, url)))
+	response, err := request.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	var session *webtransport.Session
+	select {
+	case session = <-sessionCh:
+	case <-ctx.Done():
+		t.Fatal("server did not establish WebTransport session")
+	}
+	defer session.CloseWithError(0, "test complete")
+
+	// The request stream ID is the WebTransport session ID.
+	sessionID := uint64(request.StreamID())
+	for i := 0; i < configuredLimit+1; i++ {
+		stream, err := qconn.OpenStreamSync(ctx)
+		require.NoError(t, err)
+		payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
+		payload = quicvarint.Append(payload, sessionID)
+		payload = append(payload, byte('A'+i))
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+	}
+
+	// If MaxIncomingStreams were enforced, the third stream would trigger a
+	// WT_FLOW_CONTROL_ERROR and close the session. Instead, all three arrive.
+	for i := 0; i < configuredLimit+1; i++ {
+		acceptCtx, acceptCancel := context.WithTimeout(ctx, 2*time.Second)
+		stream, err := session.AcceptStream(acceptCtx)
+		acceptCancel()
+		require.NoError(t, err, "stream %d should be accepted despite configured limit %d", i+1, configuredLimit)
+		require.NoError(t, stream.Close())
+	}
+}
