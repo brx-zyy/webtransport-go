@@ -186,3 +186,91 @@ func TestWT2RemoteCloseReasonIsReturnedUnsanitized(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), marker)
 }
+
+// TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery is a live
+// loopback test using a peer that advertises WebTransport flow control but
+// deliberately ignores the server's WT_MAX_DATA limit.
+func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
+	const configuredLimit = 4
+	s := webtransport.Server{
+		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
+		Config: &webtransport.Config{MaxIncomingData: configuredLimit},
+	}
+	defer s.Close()
+
+	sessionCh := make(chan *webtransport.Session, 1)
+	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session, err := s.Upgrade(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionCh <- session
+	})
+
+	udpConn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	webtransport.ConfigureHTTP3Server(s.H3)
+	go s.Serve(udpConn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
+	qconn, err := quic.DialAddr(ctx, addr,
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		&quic.Config{
+			EnableDatagrams:                  true,
+			EnableStreamResetPartialDelivery: true,
+			RequireStreamCreditRelease:       true,
+		},
+	)
+	require.NoError(t, err)
+	defer qconn.CloseWithError(0, "")
+
+	// A non-zero SETTINGS_WT_INITIAL_MAX_DATA value from the client negotiates
+	// WebTransport session flow control. The malicious peer then ignores WT_MAX_DATA.
+	tr := &http3.Transport{
+		EnableDatagrams: true,
+		AdditionalSettings: map[uint64]uint64{
+			0x2b61: 1, // SETTINGS_WT_INITIAL_MAX_DATA
+		},
+	}
+	defer tr.Close()
+	h3conn := tr.NewClientConn(qconn)
+	request, err := h3conn.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	url := fmt.Sprintf("https://%s/webtransport", addr)
+	require.NoError(t, request.SendRequestHeader(webtransport.NewWebTransportRequest(t, url)))
+	response, err := request.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	var session *webtransport.Session
+	select {
+	case session = <-sessionCh:
+	case <-ctx.Done():
+		t.Fatal("server did not establish WebTransport session")
+	}
+	defer session.CloseWithError(0, "test complete")
+
+	// Open a raw QUIC stream and bypass the client library's cooperative
+	// outgoingDataFlowController. The server's negotiated limit is 4 bytes.
+	stream, err := qconn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
+	payload = quicvarint.Append(payload, uint64(request.StreamID()))
+	payload = append(payload, []byte("12345")...)
+	_, err = stream.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, stream.Close())
+
+	recv, err := session.AcceptStream(ctx)
+	require.NoError(t, err)
+	buf := make([]byte, 64)
+	n, readErr := recv.Read(buf)
+	require.NoError(t, readErr)
+	require.Equal(t, "12345", string(buf[:n]))
+	require.Greater(t, n, configuredLimit,
+		"application received more stream data than negotiated MaxIncomingData")
+}
