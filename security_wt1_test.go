@@ -273,10 +273,18 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 	require.NoError(t, err)
 	buf := make([]byte, 64)
 	n, readErr := recv.Read(buf)
-	// Read returns the over-limit bytes together with the flow-control error:
-	// the limit violation is detected only after bytes have reached the caller.
+	// The QUIC read completes before the WebTransport byte counter is checked.
+	// Therefore the current read can return the over-limit bytes with no read
+	// error; the flow-control callback closes the session immediately afterward.
+	require.NoError(t, readErr)
 	require.Greater(t, n, configuredLimit,
-		"application must not receive more stream data than negotiated MaxIncomingData")
+		"the test must demonstrate delivery beyond negotiated MaxIncomingData")
 	require.Equal(t, "12345", string(buf[:n]))
-	require.ErrorContains(t, readErr, "received more than 4 bytes")
+
+	select {
+	case <-session.Context().Done():
+		// The over-limit callback must terminate the WebTransport session.
+	case <-ctx.Done():
+		t.Fatal("session remained open after receiving more than MaxIncomingData")
+	}
 }
