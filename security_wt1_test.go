@@ -194,7 +194,7 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 	const configuredLimit = 4
 	s := webtransport.Server{
 		H3:     &http3.Server{TLSConfig: webtransport.TLSConf},
-		Config: &webtransport.Config{MaxIncomingData: configuredLimit},
+		Config: &webtransport.Config{MaxIncomingStreams: 2, MaxIncomingData: configuredLimit},
 	}
 	defer s.Close()
 
