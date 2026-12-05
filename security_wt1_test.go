@@ -82,7 +82,7 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 
 	// The request stream ID is the WebTransport session ID.
 	sessionID := uint64(request.StreamID())
-	for i := 0; i < configuredLimit+1; i++ {
+	for i := range configuredLimit + 1 {
 		stream, err := qconn.OpenStreamSync(ctx)
 		require.NoError(t, err)
 		payload := quicvarint.Append(nil, 0x41) // WEBTRANSPORT_STREAM frame type
@@ -95,7 +95,7 @@ func TestWT1PeerOmittingFlowControlSettingsCanExceedConfiguredLimit(t *testing.T
 
 	// If MaxIncomingStreams were enforced, the third stream would trigger a
 	// WT_FLOW_CONTROL_ERROR and close the session. Instead, all three arrive.
-	for i := 0; i < configuredLimit+1; i++ {
+	for i := range configuredLimit + 1 {
 		acceptCtx, acceptCancel := context.WithTimeout(ctx, 2*time.Second)
 		stream, err := session.AcceptStream(acceptCtx)
 		acceptCancel()
