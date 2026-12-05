@@ -199,12 +199,14 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 	defer s.Close()
 
 	sessionCh := make(chan *webtransport.Session, 1)
+	peerSettingCh := make(chan uint64, 1)
 	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		session, err := s.Upgrade(w, r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		peerSettingCh <- w.(http3.Settingser).Settings().Other[0x2b61]
 		sessionCh <- session
 	})
 
@@ -253,6 +255,7 @@ func TestWT1NegotiatedDataLimitDoesNotPreventOverLimitDelivery(t *testing.T) {
 		t.Fatal("server did not establish WebTransport session")
 	}
 	defer session.CloseWithError(0, "test complete")
+	require.Equal(t, uint64(1), <-peerSettingCh, "client must have advertised non-zero SETTINGS_WT_INITIAL_MAX_DATA")
 
 	// Open a raw QUIC stream and bypass the client library's cooperative
 	// outgoingDataFlowController. The server's negotiated limit is 4 bytes.
